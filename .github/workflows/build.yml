@@ -1,0 +1,67 @@
+
+jobs:
+  build:
+    name: "${{ matrix.platform }} x64"
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.target == 'Both' && '["Windows","Linux"]' || inputs.target == 'Windows' && '["Windows"]' || '["Linux"]') }}
+    runs-on: ${{ matrix.platform == 'Windows' && 'windows-2025' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source }}
+          ref: ${{ inputs.revision }}
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Record source commit
+        id: source
+        shell: bash
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Firebird ${{ matrix.platform }} x64 — $sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build Windows ZIP and installer
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          PLATFORM: x64
+          FB_VS_ARCH: amd64
+          FB_PROCESSOR_ARCHITECTURE: AMD64
+          SEVENZIP: C:\Program Files\7-Zip
+          INNO6_SETUP_PATH: C:\Program Files (x86)\Inno Setup 6
+        run: |
+          for /r %%i in (*.bat) do unix2dos "%%i"
+          choco install --no-progress --yes innosetup --version=6.4.0 --allow-downgrade || exit /b 1
+          set "VSROOT="
+          pushd "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer" || exit /b 1
+          for /f "usebackq delims=" %%i in (`vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          popd
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=amd64 || exit /b 1
+          cd /d "%GITHUB_WORKSPACE%\builds\win32" || exit /b 1
+          call run_all.bat || exit /b 1
+
+      - name: Build Linux distribution
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang autoconf libtool-bin libtomcrypt-dev libtommath-dev libicu-dev zlib1g-dev cmake
+          CC=clang CXX=clang++ ./autogen.sh --enable-binreloc --prefix=/opt/firebird
+          make -j4
+          make dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Firebird-${{ matrix.platform }}-x64-${{ steps.source.outputs.sha }}
+          path: |
+            builds/install_images/Firebird-*-windows-x64.zip
+            builds/install_images/Firebird-*-windows-x64.exe
+            gen/Firebird-*-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
