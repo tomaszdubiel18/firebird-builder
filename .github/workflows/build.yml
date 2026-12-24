@@ -1,4 +1,29 @@
+name: Build Firebird
+run-name: "${{ inputs.source }} @ ${{ inputs.revision }} · ${{ inputs.target }}"
 
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Source repository
+        type: choice
+        options:
+          - tomaszdubiel18/firebird
+          - FirebirdSQL/firebird
+        required: true
+      revision:
+        description: Branch, tag or full commit SHA
+        type: string
+        default: master
+        required: true
+      target:
+        description: Release x64
+        type: choice
+        options: [Both, Windows, Linux]
+        required: true
+
+permissions:
+  contents: read
 jobs:
   build:
     name: "${{ matrix.platform }} x64"
