@@ -1,5 +1,6 @@
 name: Build Firebird
 run-name: "${{ inputs.source }} @ ${{ inputs.revision }} · ${{ inputs.target }}"
+
 on:
   workflow_dispatch:
     inputs:
@@ -27,14 +28,19 @@ permissions:
 jobs:
   build:
     name: "${{ matrix.platform }} x64"
+
     strategy:
       fail-fast: false
       matrix:
         platform: ${{ fromJSON(inputs.target == 'Both' && '["Windows","Linux"]' || inputs.target == 'Windows' && '["Windows"]' || '["Linux"]') }}
+
     runs-on: ${{ matrix.platform == 'Windows' && 'windows-2025' || 'ubuntu-24.04' }}
+
     timeout-minutes: 90
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Firebird source
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.source }}
           ref: ${{ inputs.revision }}
@@ -47,8 +53,44 @@ jobs:
         run: |
           sha=$(git rev-parse HEAD)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Firebird ${{ matrix.platform }} x64 — $sha" >> "$GITHUB_STEP_SUMMARY"
+          git log -1 --oneline
 
-      - name: Build Windows ZIP
+      - name: Prepare Windows build without installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "===== Original run_all.bat ====="
+          Get-Content builds\win32\run_all.bat
+
+          $scripts = @(
+            "builds\win32\make_install.bat",
+            "builds\install\arch-specific\win32\BuildExecutableInstall.bat"
+          )
+
+          $disabled = 0
+
+          foreach ($script in $scripts) {
+            if (Test-Path $script) {
+              Write-Host "Disabling installer script: $script"
+
+              Set-Content -Path $script -Encoding ascii -Value @(
+                '@echo off',
+                'echo Installer generation disabled by Firebird Builder',
+                'exit /b 0'
+              )
+
+              $disabled++
+            }
+          }
+
+          if ($disabled -eq 0) {
+            throw "Installer scripts not found. Check run_all.bat."
+          }
+
+      - name: Build Windows x64 Release
         if: runner.os == 'Windows'
         shell: cmd
         env:
@@ -57,42 +99,181 @@ jobs:
           FB_PROCESSOR_ARCHITECTURE: AMD64
           SEVENZIP: C:\Program Files\7-Zip
         run: |
-          for /r %%i in (*.bat) do unix2dos "%%i"
-          set "VSROOT="
-          pushd "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer" || exit /b 1
-          for /f "usebackq delims=" %%i in (`vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
-          popd
-          if not defined VSROOT exit /b 1
-          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=amd64 || exit /b 1
-          cd /d "%GITHUB_WORKSPACE%\builds\win32" || exit /b 1
-          call make_boot.bat || exit /b 1
-          call make_all.bat || exit /b 1
-          cd /d "%GITHUB_WORKSPACE%\output_x64_release" || exit /b 1
-          for %%F in (fbclient.dll firebird.exe isql.exe firebird.msg) do (
-            if not exist "%%F" (
-              echo Missing %%F
-              exit /b 1
-            )
-          )
-          if not exist "plugins\engine*.dll" exit /b 1
-          "%SEVENZIP%\7z.exe" a -tzip "%RUNNER_TEMP%\Firebird-windows-x64.zip" .\* -xr!*.pdb || exit /b 1
-          "%SEVENZIP%\7z.exe" t "%RUNNER_TEMP%\Firebird-windows-x64.zip" || exit /b 1
+          @echo off
 
-      - name: Build Linux distribution
+          echo ===== Preparing build environment =====
+
+          for /r %%i in (*.bat) do unix2dos "%%i"
+
+          set "VSROOT="
+
+          pushd "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer" || exit /b 1
+
+          for /f "usebackq delims=" %%i in (`vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+
+          popd
+
+          if not defined VSROOT (
+            echo ERROR: Visual Studio not found
+            exit /b 1
+          )
+
+          echo Visual Studio: %VSROOT%
+
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=amd64 || exit /b 1
+
+          cd /d "%GITHUB_WORKSPACE%\builds\win32" || exit /b 1
+
+          echo ===== Running original Firebird build =====
+
+          call run_all.bat
+
+          if errorlevel 1 (
+            echo ERROR: Firebird build failed
+            exit /b 1
+          )
+
+          echo ===== Build completed =====
+
+      - name: Verify Windows binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $output = Join-Path $env:GITHUB_WORKSPACE "output_x64_release"
+
+          if (!(Test-Path $output)) {
+            throw "Missing output directory: $output"
+          }
+
+          Get-ChildItem $output
+
+          $required = @(
+            "fbclient.dll",
+            "firebird.exe",
+            "isql.exe",
+            "gbak.exe",
+            "gfix.exe",
+            "firebird.msg"
+          )
+
+          foreach ($file in $required) {
+            if (!(Test-Path (Join-Path $output $file))) {
+              throw "Missing required file: $file"
+            }
+          }
+
+          if (!(Test-Path "$output\plugins\engine*.dll")) {
+            throw "Missing Firebird engine plugin"
+          }
+
+          Write-Host "===== ICU files ====="
+          Get-ChildItem "$output\icu*"
+
+          Write-Host "===== Firebird version ====="
+          & "$output\isql.exe" -z -i NUL
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to start isql.exe"
+          }
+
+      - name: Package Windows x64 ZIP
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          @echo off
+
+          cd /d "%GITHUB_WORKSPACE%\output_x64_release" || exit /b 1
+
+          echo ===== Creating ZIP archive =====
+
+          "C:\Program Files\7-Zip\7z.exe" a -tzip "%RUNNER_TEMP%\Firebird-windows-x64.zip" .\* -xr!*.pdb || exit /b 1
+
+          echo ===== Testing ZIP archive =====
+
+          "C:\Program Files\7-Zip\7z.exe" t "%RUNNER_TEMP%\Firebird-windows-x64.zip" || exit /b 1
+
+      - name: Build Linux x64 Release
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -e
+
           sudo apt-get update
-          sudo apt-get install -y build-essential clang autoconf libtool-bin libtomcrypt-dev libtommath-dev libicu-dev zlib1g-dev cmake
-          CC=clang CXX=clang++ ./autogen.sh --enable-binreloc --prefix=/opt/firebird
+
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            autoconf \
+            libtool-bin \
+            libtomcrypt-dev \
+            libtommath-dev \
+            libicu-dev \
+            zlib1g-dev \
+            cmake
+
+          CC=clang CXX=clang++ ./autogen.sh \
+            --enable-binreloc \
+            --prefix=/opt/firebird
+
           make -j4
           make dist
 
-      - name: Upload Firebird artifacts
+      - name: Show Windows compilation errors
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Write-Host "===== Compilation errors ====="
+
+          Get-ChildItem -Path $env:GITHUB_WORKSPACE -Recurse -Filter "*.log" |
+            ForEach-Object {
+              $errors = Select-String -Path $_.FullName `
+                -Pattern "fatal error|error C[0-9]+|error LNK|error MSB|error D[0-9]+|error :"
+
+              if ($errors) {
+                Write-Host "===== $($_.FullName) ====="
+                $errors | Select-Object -First 50 |
+                  ForEach-Object { Write-Host $_.Line }
+              }
+            }
+
+          Write-Host "===== ICU header locations ====="
+
+          Get-ChildItem -Path $env:GITHUB_WORKSPACE `
+            -Recurse -Filter "ucnv.h" |
+            Select-Object -ExpandProperty FullName
+
+      - name: Upload Windows build logs
+        if: failure() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: Firebird-${{ matrix.platform }}-x64-${{ steps.source.outputs.sha }}
-          path: ${{ runner.os == 'Windows' && format('{0}/Firebird-windows-x64.zip', runner.temp) || 'gen/Firebird-*-linux-x64.tar.gz' }}
+          name: Windows-build-logs-${{ steps.source.outputs.sha }}
+          path: |
+            **/*.log
+            builds/win32/run_all.bat
+            builds/win32/make_boot.bat
+            builds/win32/make_all.bat
+            builds/win32/setenvvar.bat
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Upload Windows ZIP
+        if: success() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Firebird-Windows-x64-${{ steps.source.outputs.sha }}
+          path: ${{ runner.temp }}/Firebird-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload Linux TAR.GZ
+        if: success() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Firebird-Linux-x64-${{ steps.source.outputs.sha }}
+          path: gen/Firebird-*-linux-x64.tar.gz
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
