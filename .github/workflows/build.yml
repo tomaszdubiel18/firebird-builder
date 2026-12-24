@@ -47,3 +47,52 @@ jobs:
         run: |
           sha=$(git rev-parse HEAD)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Build Windows ZIP
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          PLATFORM: x64
+          FB_VS_ARCH: amd64
+          FB_PROCESSOR_ARCHITECTURE: AMD64
+          SEVENZIP: C:\Program Files\7-Zip
+        run: |
+          for /r %%i in (*.bat) do unix2dos "%%i"
+          set "VSROOT="
+          pushd "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer" || exit /b 1
+          for /f "usebackq delims=" %%i in (`vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          popd
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=amd64 || exit /b 1
+          cd /d "%GITHUB_WORKSPACE%\builds\win32" || exit /b 1
+          call make_boot.bat || exit /b 1
+          call make_all.bat || exit /b 1
+          cd /d "%GITHUB_WORKSPACE%\output_x64_release" || exit /b 1
+          for %%F in (fbclient.dll firebird.exe isql.exe firebird.msg) do (
+            if not exist "%%F" (
+              echo Missing %%F
+              exit /b 1
+            )
+          )
+          if not exist "plugins\engine*.dll" exit /b 1
+          "%SEVENZIP%\7z.exe" a -tzip "%RUNNER_TEMP%\Firebird-windows-x64.zip" .\* -xr!*.pdb || exit /b 1
+          "%SEVENZIP%\7z.exe" t "%RUNNER_TEMP%\Firebird-windows-x64.zip" || exit /b 1
+
+      - name: Build Linux distribution
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang autoconf libtool-bin libtomcrypt-dev libtommath-dev libicu-dev zlib1g-dev cmake
+          CC=clang CXX=clang++ ./autogen.sh --enable-binreloc --prefix=/opt/firebird
+          make -j4
+          make dist
+
+      - name: Upload Firebird artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Firebird-${{ matrix.platform }}-x64-${{ steps.source.outputs.sha }}
+          path: ${{ runner.os == 'Windows' && format('{0}/Firebird-windows-x64.zip', runner.temp) || 'gen/Firebird-*-linux-x64.tar.gz' }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
